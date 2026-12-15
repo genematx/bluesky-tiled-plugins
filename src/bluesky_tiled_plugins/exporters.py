@@ -1,16 +1,32 @@
 import copy
-import json
 import os
 import re
 from collections import defaultdict
 
 from event_model import DocumentNames, schema_validators
+from tiled.utils import safe_json_dump
 
 _DESCRIPTOR_VALIDATOR = schema_validators[DocumentNames.descriptor]
 
 # Metadata keys that live on the Tiled stream node but are not part of
 # the `EventDescriptor` schema and must be stripped before validation.
 _NON_DESCRIPTOR_KEYS = frozenset({"_config_updates", "stream_name"})
+
+
+def _to_builtin(value):
+    """Recursively convert a table cell into JSON-serializable builtins.
+
+    A cell read back from the internal table may be a numpy array or,
+    for an nD array column, a numpy object array whose elements are
+    themselves numpy arrays. Calling `tolist()` only on the outer object
+    leaves the inner arrays untouched, so recurse into the resulting
+    lists to convert every level.
+    """
+    if hasattr(value, "tolist"):
+        value = value.tolist()
+    if isinstance(value, list):
+        return [_to_builtin(v) for v in value]
+    return value
 
 
 def build_descriptor_docs(raw_metadata, stream_name, run_start_uid=None):
@@ -171,6 +187,7 @@ async def json_seq_exporter(mimetype, adapter, metadata, filter_for_access):
         row_data = {}  # seq_num -> {key: value}
         row_ts = {}  # seq_num -> {key: timestamp}
         row_time = {}  # seq_num -> row time
+        table_ts = defaultdict(dict)  # seq_num -> {key: timestamp} for every ts_ column
         if "internal" in part_names:
             internal_node = await desc_node.lookup_adapter(["internal"])
             df = await internal_node.read()
@@ -179,36 +196,46 @@ async def json_seq_exporter(mimetype, adapter, metadata, filter_for_access):
                 for k in df.columns
                 if k not in {"seq_num", "time"} and not k.startswith("ts_")
             ]
+            # Timestamps for internal-array data keys stay in the table (only the
+            # values are split off into child nodes), so keep them all around to
+            # restore timestamps when merging those arrays back into events below.
+            ts_keys = [k[len("ts_") :] for k in df.columns if k.startswith("ts_")]
             for row in df.to_dict(orient="records"):
                 sn = row["seq_num"]
                 row_time[sn] = row["time"]
                 data = row_data.setdefault(sn, {})
                 ts = row_ts.setdefault(sn, {})
                 for k in keys:
-                    data[k] = (
-                        row[k].tolist() if hasattr(row[k], "__array__") else row[k]
-                    )
+                    data[k] = _to_builtin(row[k])
                     ts[k] = row[f"ts_{k}"]
+                for k in ts_keys:
+                    table_ts[sn][k] = row[f"ts_{k}"]
 
-        # 2. Ragged internal arrays live in their own child nodes with
-        # `structure_family == "ragged"`. Merge them into the event
-        # sequence so re-ingest routes them back through `write_ragged`.
-        ragged_keys = set()
-        for part_name in part_names.difference(("internal",)):
-            part_node = await desc_node.lookup_adapter([part_name])
-            if getattr(part_node, "structure_family", None) != "ragged":
+        # 2. Internal (non-external) array data lives in its own child nodes,
+        # either as regular arrays (e.g. large or string arrays written as zarr)
+        # or as `ragged` arrays. Merge them back into the event sequence so
+        # re-ingest routes them through the internal-array / ragged paths rather
+        # than mistaking them for external stream resources. Genuinely external
+        # data keys carry an `external` marker and are handled as stream
+        # resources further below.
+        data_keys_meta = desc_meta.get("data_keys", {})
+        internal_array_keys = set()
+        for part_name in sorted(part_names.difference(("internal",))):
+            if data_keys_meta.get(part_name, {}).get("external"):
                 continue
-            ragged_keys.add(part_name)
-            ragged_array = await part_node.read()
-            values = ragged_array.tolist()
-            # Assume ragged rows are ordered by seq_num; if the internal
+            part_node = await desc_node.lookup_adapter([part_name])
+            values = (await part_node.read()).tolist()
+            internal_array_keys.add(part_name)
+            # Assume array rows are ordered by seq_num; if the internal
             # table is present, seq_nums start at 1 and are contiguous.
             seq_nums = (
                 sorted(row_data.keys()) if row_data else list(range(1, len(values) + 1))
             )
             for sn, val in zip(seq_nums, values):
                 row_data.setdefault(sn, {})[part_name] = val
-                row_ts.setdefault(sn, {})[part_name] = row_time.get(sn, 0.0)
+                row_ts.setdefault(sn, {})[part_name] = table_ts.get(sn, {}).get(
+                    part_name, row_time.get(sn, 0.0)
+                )
 
         for sn in sorted(row_data.keys()):
             desc_uid = desc_time_uids[0]["uid"]
@@ -228,7 +255,9 @@ async def json_seq_exporter(mimetype, adapter, metadata, filter_for_access):
 
         # Generate Stream Resources and Datums
         desc_uid = desc_node.metadata()["uid"]
-        for data_key in part_names.difference(("internal",)).difference(ragged_keys):
+        for data_key in part_names.difference(("internal",)).difference(
+            internal_array_keys
+        ):
             # Loop over data_keys for external data only
             sres_uid = f"sr-{desc_uid}-{data_key}"  # can be anything (unique)
             dkey_node = await desc_node.lookup_adapter([data_key])
@@ -250,6 +279,11 @@ async def json_seq_exporter(mimetype, adapter, metadata, filter_for_access):
                 total_shape[0] if is_stacked else total_shape[0] // datum_shape[0]
             )
 
+            # Persist the inferred join_method so the emitted stream_resource
+            # can be re-ingested with the same semantics regardless of the
+            # consolidator's default join_method.
+            parameters.setdefault("join_method", "stack" if is_stacked else "concat")
+
             # Multi-file (multipart) data sources persist adapter-only
             # parameters and drop the original filename template. Re-derive
             # a template from the concrete asset URIs so the emitted
@@ -264,9 +298,6 @@ async def json_seq_exporter(mimetype, adapter, metadata, filter_for_access):
                     uri = base_uri
                     parameters["template"] = template
                     parameters.setdefault("chunk_shape", [1])
-                    parameters.setdefault(
-                        "join_method", "stack" if is_stacked else "concat"
-                    )
 
                     # If files don't start at index 0, offset the datum
                     # indices so consolidator regenerates the same URIs.
@@ -326,6 +357,8 @@ async def json_seq_exporter(mimetype, adapter, metadata, filter_for_access):
 
     # RFC 7464: each record is preceded by the ASCII record-separator
     # character (\x1E) and terminated by a newline.
-    yield "\x1e" + json.dumps(start_doc) + "\n"
+    # `safe_json_dump` accepts types that the builtin `json` module rejects
+    # (numpy arrays and scalars, datetime objects, ...). It returns UTF-8 bytes.
+    yield "\x1e" + safe_json_dump(start_doc).decode("utf-8") + "\n"
     for doc in result:
-        yield "\x1e" + json.dumps(doc) + "\n"
+        yield "\x1e" + safe_json_dump(doc).decode("utf-8") + "\n"

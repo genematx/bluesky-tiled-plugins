@@ -13,7 +13,7 @@ server dependencies.
 :::{tab-item} pip
 :sync: pip
 
-You will need Python 3.10 or later. You can check your version of Python by
+You will need Python 3.11 or later. You can check your version of Python by
 typing into a terminal:
 
 ```sh
@@ -173,8 +173,8 @@ tw = TiledWriter(tiled_client, batch_size=1)
 RE.subscribe(tw)
 ```
 
-By default `TiledWriter` caches documents into large batches before writing them
-to Tiled. For "live" access to data, set `batch_size=1`.
+By default `TiledWriter` caches documents into batches of 200 Events before
+writing them to Tiled. For "live" access to data, set `batch_size=1`.
 
 ### Acquire Data and Access It
 
