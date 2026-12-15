@@ -9,7 +9,7 @@ import posixpath
 from typing import Any, Optional, cast
 import warnings
 
-import httpx
+import httpx2
 import numpy
 import pyarrow
 from event_model import (
@@ -56,8 +56,9 @@ from .consolidators import (
 )
 from ..clients.catalog_of_bluesky_runs import CatalogOfBlueskyRuns
 
-# Aggregate the Event table rows and StreamDatums in batches before writing to Tiled
-BATCH_SIZE = 10000
+# Aggregate the Event table rows and StreamDatums in batches before writing to Tiled.
+# Each batch is one request, so keep it small enough for Events that carry arrays.
+BATCH_SIZE = 200
 
 # Maximum size of internal arrays from Event docs to write to tabular (SQL) storage; larger arrays will be written
 # as zarr. Set to 0 to write all internal arrays as zarr, and -1 to write all internal arrays to tabular storage.
@@ -129,9 +130,7 @@ def concatenate_stream_datums(*docs: StreamDatum):
             "All StreamDatum documents must reference the same stream_resource."
         )
     docs = tuple(sorted(docs, key=lambda doc: doc["indices"]["start"]))
-    for d1, d2 in zip(
-        docs[:-1], docs[1:]
-    ):  # TODO: use itertools.pairwise(docs) in python 3.10+
+    for d1, d2 in itertools.pairwise(docs):
         if d1["indices"]["stop"] != d2["indices"]["start"]:
             raise ValueError("StreamDatum documents must be consecutive.")
 
@@ -910,9 +909,9 @@ class _RunWriter(DocumentRouter):
         try:
             df_client.append_partition(0, table)
             return
-        except (httpx.TransportError, httpx.HTTPStatusError) as err:
+        except (httpx2.TransportError, httpx2.HTTPStatusError) as err:
             if (
-                isinstance(err, httpx.HTTPStatusError)
+                isinstance(err, httpx2.HTTPStatusError)
                 and err.response.status_code < 500
                 and err.response.status_code != 429
             ):
@@ -991,7 +990,14 @@ class _RunWriter(DocumentRouter):
             key=doc["uid"],
             metadata={"start": truncate_json_overflow(dict(doc))},
             specs=[
-                *(Spec(s) if isinstance(s, str) else Spec(**s) for s in extra_specs),
+                *(
+                    s
+                    if isinstance(s, Spec)
+                    else Spec(s)
+                    if isinstance(s, str)
+                    else Spec(**s)
+                    for s in extra_specs
+                ),
                 Spec("BlueskyRun", version="3.0"),
             ],
             access_tags=self.access_tags,
@@ -1280,7 +1286,7 @@ class TiledWriter:
             to Tiled. All documents for the entire Bluesky Run will be written in JSONLines format,
             allowing for recovery in case of errors during the writing process.
         batch_size : int
-            The number of Events or StreamDatums collect before writing them to Tiled.
+            The number of Events or StreamDatums collect before writing them to Tiled (default 200).
             This is useful for reducing the number of write operations and improving performance when
             writing large amounts of data (e.g. database migration). For streaming applications,
             it is recommended to set this parameter to <= 1, so that each Event or StreamDatum is written
