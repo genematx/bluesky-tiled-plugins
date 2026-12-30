@@ -7,11 +7,15 @@ from typing import Any
 
 from tiled.client.container import Container
 from tiled.client.utils import handle_error, retry_context
-from tiled.queries import Comparison, Eq, Like
+from tiled.queries import Comparison, Eq, KeyLike, KeyLookup, Like
 from tiled.utils import safe_json_dump
 
 from ..queries import RawMongo, ScanIDRange, TimeRange, _PartialUID, _ScanID
 from .bluesky_run import BlueskyRunV2, BlueskyRunV3
+
+# Queries whose `key` is matched against the node key (the run uid) rather
+# than being a path into the metadata.
+_NODE_KEY_QUERIES = (KeyLookup, KeyLike)
 
 
 class CatalogOfBlueskyRuns(Container):
@@ -96,19 +100,61 @@ class CatalogOfBlueskyRuns(Container):
                 return bool(spec.version and spec.version.startswith("3."))
         return False
 
+    @functools.cached_property
+    def _supports_key_like(self):
+        # Only use `key_like` queries when the server supports and advertises it.
+        return "key_like" in self.context.server_info.queries
+
+    def _partial_uid_query(self, partial_uid):
+        """The query used to match runs whose uid starts with `partial_uid`.
+
+        A run's key is its uid, so matching on the key (`KeyLike`) uses the
+        catalog's indexed `key` column. The alternative, `Like` on the `start.uid`
+        metadata field, cannot use an index and scans every run in the catalog (slow).
+        """
+        if self._supports_key_like:
+            return KeyLike(partial_uid, before=False)
+        return Like("start.uid", f"{partial_uid}%")
+
     def __getitem__(self, key):
         # For convenience and backward-compatiblity reasons, we support
         # some "magic" here that is helpful in an interactive setting.
         if isinstance(key, str):
             # CASE 1: Interpret key as a uid or partial uid.
+            # A uid from bluesky is a UUID4, 36 characters, so the length
+            # tells which it is, and the matching lookup is tried first: one
+            # request in either case. The other lookup is only a fallback, to
+            # keep keys that are not UUID4s reachable.
             if len(key) == 36:
                 # This looks like a full uid. Try direct lookup first.
                 try:
                     return super().__getitem__(key)
                 except KeyError:
-                    # Fall back to partial uid lookup below.
+                    # It may be the first 36 characters of a longer key.
                     pass
-            return self._lookup_by_partial_uid(key)
+                return self._lookup_by_partial_uid(key)
+            try:
+                return self._lookup_by_partial_uid(key)
+            except (ValueError, KeyError) as error:
+                # The key is too short to be a partial uid, or more than one
+                # run starts with it. It may still be the whole key of some
+                # child node that is not keyed by a UUID4, as nothing actually
+                # enforces that all children of a CatalogOfBlueskyRuns adhere
+                # to UUID4 keys. Thus, we fall back to resolve a key like
+                # "scan1" beside "scan10". (An empty key is not looked
+                # up: it would fetch this catalog itself.)
+                # When the search matched on the node key (KeyLike), no match
+                # also means no such key, and the KeyError stands. The other queries
+                # match on the `start.uid` metadata; a child node that is not a Bluesky
+                # run does not have it, so no match there says nothing about the key.
+                searched_key = self.is_sql and self._supports_key_like
+                conclusive = searched_key and isinstance(error, KeyError)
+                if key.strip("/") and not conclusive:
+                    try:
+                        return super().__getitem__(key)
+                    except KeyError:
+                        pass
+                raise
         if isinstance(key, numbers.Integral):
             if key > 0:
                 # CASE 2: Interpret key as a scan_id.
@@ -146,7 +192,7 @@ class CatalogOfBlueskyRuns(Container):
                 f"Partial uid {partial_uid!r} is too short. It must include at least 5 characters."
             )
         if self.is_sql:
-            query = Like("start.uid", f"{partial_uid}%")
+            query = self._partial_uid_query(partial_uid)
         else:
             query = _PartialUID(partial_uids=[partial_uid])
         results = self.search(query).values().head(2)
@@ -200,7 +246,7 @@ class CatalogOfBlueskyRuns(Container):
                 )
             (partial_uid,) = query.partial_uids
             if self.is_sql:
-                query = Like("start.uid", f"{partial_uid}%")
+                query = self._partial_uid_query(partial_uid)
             else:
                 query = _PartialUID(partial_uids=[partial_uid])
             result = super().search(query)
@@ -212,13 +258,18 @@ class CatalogOfBlueskyRuns(Container):
             query = RawMongo(start=query)
             result = super().search(query)
         else:
-            if hasattr(query, "key"):
-                if not (
+            # For queries on metadata, `key` is a path into the metadata;
+            # default to searching the RunStart document. For the queries in
+            # _NODE_KEY_QUERIES, `key` is matched against the node key (the run uid).
+            if (
+                hasattr(query, "key")
+                and not isinstance(query, _NODE_KEY_QUERIES)
+                and not (
                     query.key.startswith("start.") or query.key.startswith("stop.")
-                ):
-                    # Default to searching RunStart document.
-                    query = copy.copy(query)
-                    query.key = f"start.{query.key}"
+                )
+            ):
+                query = copy.copy(query)
+                query.key = f"start.{query.key}"
             result = super().search(query)
         return result
 
@@ -229,7 +280,7 @@ class CatalogOfBlueskyRuns(Container):
                 response = self.context.http_client.post(
                     link, content=safe_json_dump({"name": name, "doc": doc})
                 )
-        handle_error(response)
+                handle_error(response)
 
 
 class IndexCallable:

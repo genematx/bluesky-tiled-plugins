@@ -1,16 +1,18 @@
+import contextlib
+import contextvars
 import copy
 import itertools
 import logging
 import math
 from collections import defaultdict, deque, namedtuple
-from collections.abc import Callable
-from dataclasses import asdict
+from collections.abc import Callable, Iterable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
 import posixpath
-import re
 from typing import Any, Optional, cast
 import warnings
 
-import httpx
+import httpx2
 import numpy
 import pyarrow
 from event_model import (
@@ -44,26 +46,30 @@ from tiled.client.dataframe import DataFrameClient
 from tiled.client.utils import handle_error, retry_context
 from tiled.structures.core import Spec
 from tiled.utils import ensure_uri, safe_json_dump
+from opentelemetry import trace
 from packaging.version import Version
 
-from ..utils import truncate_json_overflow
+from ..tracing import tracer
+from ..utils import truncate_json_overflow, split_table
 from ._dispatcher import Dispatcher
 from ._json_writer import JSONLinesWriter, JSONDictWriter
-from .validator import ValidationException
 from .consolidators import (
     ConsolidatorBase,
-    DataSource,
     Patch,
     consolidator_factory,
 )
 from ..clients.catalog_of_bluesky_runs import CatalogOfBlueskyRuns
 
-# Aggregate the Event table rows and StreamDatums in batches before writing to Tiled
-BATCH_SIZE = 10000
+# Aggregate the Event table rows and StreamDatums in batches before writing to Tiled.
+# Each batch is one request, so keep it small enough for Events that carry arrays.
+BATCH_SIZE = 200
 
 # Maximum size of internal arrays from Event docs to write to tabular (SQL) storage; larger arrays will be written
 # as zarr. Set to 0 to write all internal arrays as zarr, and -1 to write all internal arrays to tabular storage.
 MAX_ARRAY_SIZE = 16
+
+# Maximum number of columns in a single table; larger tables will be split into multiple tables
+MAX_TABLE_COLUMNS = 1024
 
 # Disallow using reserved words as data_keys identifiers
 # Related: https://github.com/bluesky/event-model/pull/223
@@ -80,7 +86,7 @@ JSON_TO_NUMPY_DTYPE = {
 
 # A lookup table for converting Bluesky spec names to MIME types
 MIMETYPE_LOOKUP = defaultdict(
-    lambda: "application/octet-stream",
+    lambda: "application/unknown",
     {
         "HDF5": "application/x-hdf5",
         "AD_HDF5": "application/x-hdf5",
@@ -128,9 +134,7 @@ def concatenate_stream_datums(*docs: StreamDatum):
             "All StreamDatum documents must reference the same stream_resource."
         )
     docs = tuple(sorted(docs, key=lambda doc: doc["indices"]["start"]))
-    for d1, d2 in zip(
-        docs[:-1], docs[1:]
-    ):  # TODO: use itertools.pairwise(docs) in python 3.10+
+    for d1, d2 in itertools.pairwise(docs):
         if d1["indices"]["stop"] != d2["indices"]["start"]:
             raise ValueError("StreamDatum documents must be consecutive.")
 
@@ -162,11 +166,16 @@ ExternalEventDataReference = namedtuple(
 class _ConditionalBackup:
     """Callback to save Bluesky data if the primary callback fails.
 
-    Callback that tries to call the primary callback and,
-    if it fails, flushes the buffer to backup callbacks.
+    Callback that tries to call the primary callback and, if it fails, flushes
+    the buffer to backup callbacks.
 
-    Once an error has been encountererd in the primary callback,
-    all subsequent documents would be sent to the backup callbacks as well.
+    Once an error has been encountered in the primary callback, the primary
+    callback is *abandoned* for the remainder of the run: all documents
+    (including the buffered ones already seen) are sent to the backup callbacks
+    only. This guarantees that a failed run never receives further writes --
+    in particular the Stop document -- from the primary, so a partially
+    written run can not masquerade as a complete one; the full document
+    stream is preserved in the backups for later replay.
 
     This callback is intended to be used with a `RunRouter` and process
     documents from a single Bluesky run.
@@ -181,30 +190,32 @@ class _ConditionalBackup:
         self.primary_callback = primary_callback
         self.backup_callbacks = backup_callbacks
         self._buffer: deque[tuple[str, DocumentType]] = deque(maxlen=maxlen)
-        self._push_to_backup = False
+        self._primary_failed = False
 
     def __call__(self, name: str, doc: DocumentType):
         self._buffer.append((name, doc))
 
-        try:
-            self.primary_callback(name, doc)
-        except Exception as e:
-            logger.warning(
-                f"Primary callback {type(self.primary_callback).__name__} failed: {e}. "
-                "Flushing buffer to backup callbacks.",
-                stacklevel=2,
-            )
-            self._push_to_backup = True
+        if not self._primary_failed:
+            try:
+                self.primary_callback(name, doc)
+            except Exception:
+                logger.exception(
+                    f"Primary callback {type(self.primary_callback).__name__} failed "
+                    f"while processing a {name!r} document. No further documents from "
+                    "this run will be sent to the primary callback; the full run is "
+                    "routed to the backup callbacks instead."
+                )
+                self._primary_failed = True
 
-        if self._push_to_backup:
-            for name, doc in self._buffer:
+        if self._primary_failed:
+            for buffered_name, buffered_doc in self._buffer:
                 for bcb in self.backup_callbacks:
                     try:
-                        bcb(name, doc)
-                    except Exception as e:
-                        logger.warning(
-                            f"Backup callback {bcb.__class__.__name__} failed with error: {e}",
-                            stacklevel=2,
+                        bcb(buffered_name, buffered_doc)
+                    except Exception:
+                        logger.exception(
+                            f"Backup callback {bcb.__class__.__name__} failed "
+                            f"while processing a {buffered_name!r} document."
                         )
             self._buffer.clear()
 
@@ -238,7 +249,7 @@ class RunNormalizer(DocumentRouter):
         self.dispatcher = Dispatcher()
         self.patches = patches or {}
         self.spec_to_mimetype = defaultdict(
-            lambda: "application/octet-stream",
+            lambda: "application/unknown",
             {**MIMETYPE_LOOKUP, **(spec_to_mimetype or {})},
         )
 
@@ -472,7 +483,7 @@ class RunNormalizer(DocumentRouter):
         # Rename some fields (in-place) to match the current schema for the descriptor
         # Loop over all dictionaries that specify data_keys (both event data_keys or configuration data_keys)
         conf_data_keys = (
-            obj["data_keys"].values() for obj in doc.get("configuration", {}).values()
+            obj.get("data_keys", {}).values() for obj in doc.get("configuration", {}).values()
         )
         for data_keys_spec in itertools.chain(
             doc["data_keys"].values(), *conf_data_keys
@@ -493,9 +504,11 @@ class RunNormalizer(DocumentRouter):
             ):
                 data_keys_spec["dtype_numpy"] = dtype_numpy
 
-            # Ensure that shape is not None; otherwise, set it to an empty tuple
-            if "shape" in data_keys_spec and data_keys_spec.get("shape") is None:
-                data_keys_spec["shape"] = ()
+            # Ensure that shape is not None; otherwise, set it to an empty list. Convert to int.
+            if shape := data_keys_spec.get("shape", None):
+                data_keys_spec["shape"] = [int(s) if s is not None else None for s in shape]
+            else:
+                data_keys_spec["shape"] = []
 
         # Ensure that all event data_keys have object_name assigned, if known (for consistency)
         # If "object_keys" are not present, do not reconstruct them -- they are optional
@@ -642,6 +655,74 @@ class RunNormalizer(DocumentRouter):
         self.dispatcher.unsubscribe(token)
 
 
+@dataclass
+class _ExternalData:
+    """The external data of one data_key of a Bluesky event stream, and its node in Tiled
+
+    The node is an array (or bytes) node whose data lives in files that Tiled does
+    not manage. `client` is the Tiled client of that node.
+    """
+
+    consolidator: ConsolidatorBase
+    parent: Container  # the node of the event stream, which contains this node
+    client: BaseClient | None = None  # None until the node is registered in Tiled
+    metadata: dict[str, Any] | None = None  # metadata the node was registered with
+    # True once the data source was updated after registration. Tiled sends such
+    # an update to the websocket subscribers of this node, so the node then has a
+    # live stream that must be closed. A registration is sent to the subscribers
+    # of the parent instead.
+    updated: bool = False
+
+    def register(self, access_tags: list[str] | None) -> None:
+        """Register the node in Tiled
+
+        The node is created with the current data source and metadata of its
+        Consolidator.
+        """
+        data_source = self.consolidator.get_data_source()
+        self.metadata = copy.deepcopy(self.consolidator.metadata)
+        self.client = self.parent.new(
+            key=self.consolidator.data_key,
+            structure_family=data_source.structure_family,
+            data_sources=[data_source],
+            metadata=self.metadata,
+            specs=[],
+            access_tags=access_tags,
+        )
+
+    def update(self, patch: Patch) -> None:
+        """Send the current data source of the Consolidator to the registered node
+
+        `patch` is the part of the data that was added since the last update.
+        """
+        client = cast("BaseClient", self.client)
+        self.updated = True
+        data_source = self.consolidator.get_data_source()
+        # Get and set the ID of the existing DataSource record
+        data_source.id = client.data_sources()[0].id
+
+        # Backompatibility: if the server is older than 0.2.4,
+        # it can not accept the "properties" field in the data source.
+        # This can be removed in later releases.
+        if Version(client.context.server_info.library_version) < Version("0.2.4"):
+            data_source = {
+                k: v for k, v in asdict(data_source).items() if k != "properties"
+            }
+
+        for attempt in retry_context():
+            with attempt:
+                handle_error(
+                    client.context.http_client.put(
+                        client.uri.replace("/metadata/", "/data_source/", 1),
+                        content=safe_json_dump({"data_source": data_source}),
+                        params={
+                            "patch_shape": ",".join(map(str, patch.shape)),
+                            "patch_offset": ",".join(map(str, patch.offset)),
+                        },
+                    )
+                )
+
+
 class _RunWriter(DocumentRouter):
     def __init__(
         self,
@@ -650,6 +731,8 @@ class _RunWriter(DocumentRouter):
         max_array_size: int = MAX_ARRAY_SIZE,
         validate: bool = False,
         ignore_errors: Optional[list[str]] = None,
+        streaming: bool = True,
+        max_workers: int = 1,
     ):
         """Write documents from a single Bluesky Run into Tiled.
 
@@ -665,6 +748,8 @@ class _RunWriter(DocumentRouter):
 
         client : BaseClient
             The Tiled client to use for writing the data.
+
+        See `TiledWriter` for the other parameters.
         """
 
         self.client = client
@@ -672,7 +757,6 @@ class _RunWriter(DocumentRouter):
         self._desc_nodes: dict[
             str, Container
         ] = {}  # references to the descriptor nodes by their uid's and names
-        self._sres_nodes: dict[str, BaseClient] = {}
         self._internal_tables: dict[
             str, DataFrameClient
         ] = {}  # references to the internal tables by desc_names
@@ -680,7 +764,10 @@ class _RunWriter(DocumentRouter):
             str, ArrayClient
         ] = {}  # refs to the internal arrays by desc_name/data_key
         self._stream_resource_cache: dict[str, StreamResource] = {}
-        self._consolidators: dict[str, ConsolidatorBase] = {}
+        # External data by `full_data_key` (desc_name + data_key), and the
+        # `full_data_key` of each StreamResource by its uid.
+        self._external_data: dict[str, _ExternalData] = {}
+        self._full_data_keys: dict[str, str] = {}
         self._internal_data_cache: dict[str, list[dict[str, Any]]] = defaultdict(list)
         # sres_uid : (concatenated) StreamDatum
         self._external_data_cache: dict[str, StreamDatum] = {}
@@ -688,13 +775,91 @@ class _RunWriter(DocumentRouter):
         self._int_array_keys: dict[str, set[str]] = defaultdict(set)
         # data_keys with array data of inconsistent length, by desc_name
         self._int_ragged_array_keys: dict[str, set[str]] = defaultdict(set)
+        # Mapping of dimension size -> shared dimension name for internal arrays,
+        # by desc_name, so equal-sized dimensions align in the xarray Dataset.
+        self._int_dims_names: dict[str, dict[int, str]] = defaultdict(dict)
         self._batch_size: int = batch_size
         self._max_array_size: int = max_array_size  # Max array size in SQL
         self._validate: bool = validate
+        self._streaming: bool = streaming
+        self._max_workers: int = max_workers
         self.ignore_errors = ignore_errors or []
         self.data_keys: dict[str, DataKey] = {}
         self.access_tags: list[str] | None = None
         self.notes: list[str] = []
+        # The trace span of writing the run, from its Start to its Stop document, and
+        # whether an operation on the run is being traced within it
+        self._span: trace.Span | None = None
+        self._in_traced_operation = False
+
+    @contextlib.contextmanager
+    def _traced(self, name: str, **attributes):
+        """A span of an operation on the run in Tiled, as the current span.
+
+        The documents of a run arrive in separate calls, so the span of the run can not
+        be the current span while they are handled; the span of an operation is made
+        a child of it instead (and of the operation in progress, if any; an error is
+        recorded on all of them). Without a span of the run, nothing is recorded.
+        """
+        if self._span is None:
+            yield
+            return
+        attributes = {k: v for k, v in attributes.items() if v is not None}
+        if self._in_traced_operation:
+            with tracer.start_as_current_span(name, attributes=attributes):
+                yield
+            return
+        self._in_traced_operation = True
+        try:
+            with trace.use_span(self._span):
+                with tracer.start_as_current_span(name, attributes=attributes):
+                    yield
+        finally:
+            self._in_traced_operation = False
+
+    def _for_each(self, func: Callable[[Any], Any], items: Iterable[Any]) -> list[Any]:
+        """Call `func` on each item and return the results in the same order.
+
+        If `max_workers` > 1, the calls run concurrently in threads. Each call runs
+        in a copy of the current context, so its spans join the current trace. All
+        calls run to completion even if one fails; the first error (in item order)
+        is then raised.
+        """
+        items = list(items)
+        if self._max_workers <= 1 or len(items) <= 1:
+            return [func(item) for item in items]
+        with ThreadPoolExecutor(min(self._max_workers, len(items))) as executor:
+            futures = [
+                executor.submit(contextvars.copy_context().run, func, item)
+                for item in items
+            ]
+        return [future.result() for future in futures]
+
+    def _internal_dims(
+        self, desc_name: str, shape: tuple[int | None, ...]
+    ) -> tuple[str, ...]:
+        """Return dimension names for an internal array.
+
+        The leading (event) dimension is always `time`. Each subsequent
+        dimension of a known size is named after that size, reusing a name for
+        every recurrence of the size across all internal arrays in the stream,
+        so equal-sized dimensions align in the xarray Dataset while different
+        sizes stay distinct; these use a `dim_int_{i}` prefix. A dimension of
+        unknown size (`None`, i.e. a ragged/variable-length dimension) can not
+        be shared and is named `dim_rgd_{axis}` per array by its axis position.
+        Both prefixes distinguish internal dimensions from external (regular)
+        dimension names.
+        """
+        names = self._int_dims_names[desc_name]
+        dims = ["time"]
+        for axis, size in enumerate(shape[1:], start=1):
+            if size is None:
+                dims.append(f"dim_rgd_{axis}")
+                continue
+            if size not in names:
+                names[size] = f"dim_int_{len(names) + 1}"
+            dims.append(names[size])
+        return tuple(dims)
 
     def _write_internal_data(
         self, data_cache: list[dict[str, Any]], desc_node: Container
@@ -702,9 +867,21 @@ class _RunWriter(DocumentRouter):
         """Write the internal data table to Tiled and clear the cache."""
 
         desc_name = desc_node.item["id"]  # Name of the descriptor (stream)
+        with self._traced(
+            "btp.internal_data.write", stream=desc_name, rows=len(data_cache)
+        ):
+            self._do_write_internal_data(data_cache, desc_node, desc_name)
+
+    def _do_write_internal_data(
+        self, data_cache: list[dict[str, Any]], desc_node: Container, desc_name: str
+    ):
         # 1. Write internal array data, if any; remove it from the tabular data
         for key in self._int_array_keys[desc_name]:
-            arr_lst = [row.pop(key) for row in data_cache if key in row]
+            arr_lst = [row[key] for row in data_cache if key in row]
+            if not arr_lst:
+                # No data received for this key in the current batch (e.g. it was
+                # supplied out-of-band as an external stream resource); nothing to write.
+                continue
 
             # Pad the arrays with NaNs to make them the same length if necessary
             min_len, max_len = (
@@ -720,28 +897,53 @@ class _RunWriter(DocumentRouter):
                 logger.warning(msg)
                 self.notes.append(msg)
 
-            # Create a new "internal" array data node or update the existing one
-            if not (arr_client := self._internal_arrays.get(f"{desc_name}/{key}")):
-                metadata = truncate_json_overflow(self.data_keys.get(key, {}))
-                try:
-                    array = numpy.array(
-                        arr_lst, dtype=metadata.get("dtype_numpy", None)
-                    )
-                except ValueError as e:
-                    logger.error(
-                        f"Error creating numpy array for key '{key}' in stream '{desc_name}': {e}."
-                    )
-                    array = numpy.array(arr_lst)
-                    metadata["dtype_numpy"] = str(array.dtype)
-                    logger.warning(
-                        f"Falling back to default dtype '{metadata['dtype_numpy']}'"
-                    )
+            # Build the numpy array for this batch. For an existing node reuse its
+            # dtype; otherwise take the declared dtype, letting numpy infer it
+            # (e.g. a fixed-width string dtype) when the declared dtype is `Object`.
+            arr_client = self._internal_arrays.get(f"{desc_name}/{key}")
+            metadata = truncate_json_overflow(self.data_keys.get(key, {}))
+            dtype = (
+                arr_client.dtype
+                if arr_client is not None
+                else (metadata.get("dtype_numpy") or None)
+            )
+            if dtype is not None and numpy.dtype(dtype).kind == "O":
+                dtype = None
+            try:
+                array = numpy.array(arr_lst, dtype=dtype)
+            except ValueError as e:
+                logger.error(
+                    f"Error creating numpy array for key '{key}' in stream '{desc_name}': {e}."
+                )
+                array = numpy.array(arr_lst)
+                logger.warning(f"Falling back to default dtype '{array.dtype}'")
 
+            # A zero-length dimension can not be stored as a zarr array because
+            # zarr can not chunk a zero-length dimension. Rather than fail the write
+            # for the whole run, leave the values in the tabular data so they are
+            # stored in the SQL table with their original dtype.
+            if 0 in array.shape:
+                msg = (
+                    f"Internal array data for key '{key}' in stream '{desc_name}' has a "
+                    f"zero-length dimension (shape {array.shape}) and can not be stored "
+                    f"as a zarr array; it is stored in the internal table instead."
+                )
+                logger.warning(msg)
+                self.notes.append(msg)
+                continue
+
+            # The array is written as a zarr node, so remove it from the tabular data.
+            for row in data_cache:
+                row.pop(key, None)
+
+            # Create a new "internal" array data node or update the existing one
+            if arr_client is None:
+                metadata["dtype_numpy"] = str(array.dtype)
                 arr_client = desc_node.write_array(
                     array,
                     key=key,
                     metadata=metadata,
-                    dims=("time", "dim_1"),  # Always 2D
+                    dims=self._internal_dims(desc_name, array.shape),
                     access_tags=self.access_tags,
                 )
 
@@ -751,14 +953,21 @@ class _RunWriter(DocumentRouter):
                 )
             else:
                 arr_client.patch(
-                    numpy.array(arr_lst, dtype=arr_client.dtype),
+                    array,
                     offset=arr_client.shape[:1],
                     extend=True,
                 )
 
         # 2. Write internal ragged array data, if any; remove it from the tabular data
         for key in self._int_ragged_array_keys[desc_name]:
-            from tiled.structures.ragged import make_ragged_array
+            try:
+                from tiled.structures.ragged import make_ragged_array
+            except ImportError as err:
+                raise ImportError(
+                    "Writing ragged (variable-length) array data requires optional "
+                    "dependencies. Install them with: "
+                    "pip install bluesky-tiled-plugins[ragged]"
+                ) from err
 
             arr_lst = [row.pop(key) for row in data_cache if key in row]
             shape = (len(arr_lst), *self.data_keys[key].get("shape", ()))
@@ -771,7 +980,7 @@ class _RunWriter(DocumentRouter):
                     array,
                     key=key,
                     metadata=metadata,
-                    dims=("time", *[f"dim_{i}" for i in range(1, len(shape))]),
+                    dims=self._internal_dims(desc_name, shape),
                     access_tags=self.access_tags,
                 )
                 self._internal_arrays[f"{desc_name}/{key}"] = arr_client
@@ -785,95 +994,199 @@ class _RunWriter(DocumentRouter):
         if not (table := pyarrow.Table.from_pylist(data_cache)):
             return  # Nothing to write
 
-        if not (df_client := self._internal_tables.get(desc_name)):
-            # Create a new "internal" data node and write the initial piece of data
-            metadata = {
-                k: v for k, v in self.data_keys.items() if k in table.column_names
-            }
-            metadata = truncate_json_overflow(metadata)
-            # Replace any nulls in the schema with string type
-            schema = copy.copy(table.schema)
-            for i, field in enumerate(table.schema):
-                if pyarrow.types.is_null(field.type):
-                    schema = schema.set(i, field.with_type(pyarrow.string()))
-                elif pyarrow.types.is_list(field.type) and pyarrow.types.is_null(
-                    field.type.value_type
-                ):
-                    schema = schema.set(
-                        i, field.with_type(pyarrow.list_(pyarrow.string()))
-                    )
-            # Initialize the table and keep a reference to the client
-            df_client = desc_node.create_appendable_table(
-                schema=schema,
-                key="internal",
-                metadata=metadata,
-                access_tags=self.access_tags,
+        suffix_and_tables = [("", table)]
+        if table.num_columns > MAX_TABLE_COLUMNS:
+            suffix_and_tables = [
+                (f"_{i}", tab)
+                for i, tab in enumerate(split_table(table, MAX_TABLE_COLUMNS))
+            ]
+
+        for suffix, table in suffix_and_tables:
+            if not (df_client := self._internal_tables.get(f"{desc_name}{suffix}")):
+                # Create a new "internal" data node and write the initial piece of data
+                metadata = {
+                    k: v for k, v in self.data_keys.items() if k in table.column_names
+                }
+                metadata = truncate_json_overflow(metadata)
+                # Replace any nulls in the schema with string type
+                schema = copy.copy(table.schema)
+                for i, field in enumerate(table.schema):
+                    if pyarrow.types.is_null(field.type):
+                        schema = schema.set(i, field.with_type(pyarrow.string()))
+                    elif pyarrow.types.is_list(field.type) and pyarrow.types.is_null(
+                        field.type.value_type
+                    ):
+                        schema = schema.set(
+                            i, field.with_type(pyarrow.list_(pyarrow.string()))
+                        )
+                # Initialize the table and keep a reference to the client
+                df_client = desc_node.create_appendable_table(
+                    schema=schema,
+                    key=f"internal{suffix}",
+                    metadata=metadata,
+                    access_tags=self.access_tags,
+                )
+                self._internal_tables[f"{desc_name}{suffix}"] = df_client
+
+            self._append_with_retry(df_client, table, desc_name)
+
+    def _append_with_retry(self, df_client: DataFrameClient, table, desc_name: str):
+        """Append rows to the internal table, retrying on transient errors.
+
+        The Tiled client deliberately does not retry an append whose request may
+        have already been processed by the server (e.g. the response was lost to
+        a read timeout), because a retry can duplicate the appended rows. For
+        Bluesky event data we accept that trade-off rather than failing the run.
+        Such a retry is forced here, with a warning and a note recorded in the run
+        metadata so that possibly duplicated rows can be identified later.
+
+        Client errors (4xx) are not retried -- they would fail again."""
+        try:
+            df_client.append_partition(0, table)
+            return
+        except (httpx2.TransportError, httpx2.HTTPStatusError) as err:
+            if (
+                isinstance(err, httpx2.HTTPStatusError)
+                and err.response.status_code < 500
+                and err.response.status_code != 429
+            ):
+                raise  # A client error (4xx); retrying would not help.
+            min_seq_num, max_seq_num = pyarrow.compute.min_max(
+                table["seq_num"]
+            ).values()
+            if min_seq_num == max_seq_num:
+                msg = f"Affected 'seq_num': {min_seq_num}."
+            else:
+                msg = f"Affected 'seq_num' range: {min_seq_num} - {max_seq_num}."
+            msg = (
+                f"Appending {table.num_rows} rows to the internal table of stream "
+                f"'{desc_name}' failed with {err!r}; forcing a retry. If the failed "
+                "attempt was in fact processed by the server, the rows may be duplicated."
+                f" {msg}"
             )
-            self._internal_tables[desc_name] = df_client
-
-        df_client.append_partition(0, table)
-
-    def _update_consolidator(self, doc: StreamDatum):
-        """Register the external data from StreamDatum in the Consolidator"""
-
-        sres_uid, desc_uid = doc["stream_resource"], doc["descriptor"]
-        sres_node, consolidator = self.get_sres_node(sres_uid, desc_uid)
-        patch = consolidator.consume_stream_datum(doc)
-        return sres_node, consolidator, patch
-
-    def _update_data_source_for_node(
-        self, node: BaseClient, data_source: DataSource, patch: Patch | None = None
-    ):
-        """Update DataSource of the node in Tiled corresponding to the StreamResource"""
-        # Get and set the ID of the existing DataSource record
-        data_source.id = node.data_sources()[0].id
-
-        # Backompatibility: if the server is older than 0.2.4,
-        # it can not accept the "properties" field in the data source.
-        # This can be removed in later releases.
-        if Version(node.context.server_info.library_version) < Version("0.2.4"):
-            data_source = {
-                k: v for k, v in asdict(data_source).items() if k != "properties"
-            }
+            logger.warning(msg)
+            self.notes.append(msg)
 
         for attempt in retry_context():
             with attempt:
-                response = node.context.http_client.put(
-                    node.uri.replace("/metadata/", "/data_source/", 1),
-                    content=safe_json_dump({"data_source": data_source}),
-                    params={
-                        "patch_shape": ",".join(map(str, patch.shape)),
-                        "patch_offset": ",".join(map(str, patch.offset)),
-                    }
-                    if patch
-                    else None,
-                )
-        handle_error(response)
+                df_client.append_partition(0, table)
 
     def _write_external_data(self, doc: StreamDatum):
         """Register (or update) the external data from StreamDatum in Tiled"""
 
-        sres_node, consolidator, patch = self._update_consolidator(doc)
-        self._update_data_source_for_node(
-            sres_node, consolidator.get_data_source(), patch
+        external = self._get_external_data(doc["stream_resource"], doc["descriptor"])
+        if external.client is None:
+            self._register_external_data(external)
+        self._update_external_data(
+            external, external.consolidator.consume_stream_datum(doc)
         )
 
     def start(self, doc: RunStart):
+        self._span = tracer.start_span(
+            "btp.run.write",
+            attributes={
+                k: v
+                for k, v in (
+                    ("btp.run.uid", doc["uid"]),
+                    ("btp.run.scan_id", doc.get("scan_id")),
+                    ("btp.run.plan_name", doc.get("plan_name")),
+                )
+                if v is not None
+            },
+        )
+        with self._traced("btp.run.start"):
+            self._create_root_node(doc)
+
+    def _create_root_node(self, doc: RunStart):
         doc = copy.copy(doc)
         self.access_tags = doc.pop("tiled_access_tags", None)  # type: ignore
+        extra_specs = doc.pop("tiled_specs", None) or []
         self.root_node = self.client.create_container(
             key=doc["uid"],
             metadata={"start": truncate_json_overflow(dict(doc))},
-            specs=[Spec("BlueskyRun", version="3.0")],
+            specs=[
+                *(
+                    s
+                    if isinstance(s, Spec)
+                    else Spec(s)
+                    if isinstance(s, str)
+                    else Spec(**s)
+                    for s in extra_specs
+                ),
+                Spec("BlueskyRun", version="3.0"),
+            ],
             access_tags=self.access_tags,
         )
+
+    def _close_stream_tree(self) -> None:
+        if self.root_node is None:
+            return
+        with self._traced("btp.run.close_streams"):
+            self._do_close_stream_tree()
+
+    def _do_close_stream_tree(self) -> None:
+        # "Closing" here ends the live (websocket) stream of a node, which tells its
+        # subscribers that no more updates will come. It is unrelated to Bluesky
+        # event streams, which are container nodes in the run.
+        try:
+            # Close the run and all its descendants in one request.
+            cast("Container", self.root_node).close_stream(recursive=True)
+            return
+        except NotImplementedError:
+            # An older server ignores `recursive` and has closed only the run.
+            # Close the other nodes one by one.
+            pass
+        # Data nodes first, then the event stream nodes. Skip external data nodes
+        # that were never updated after registration (see `streaming`): nothing was
+        # sent to their subscribers, and closing them would only start a live
+        # stream. If validation is on, close them all, because validation may have
+        # updated any of them.
+        levels: tuple[Iterable[BaseClient], ...] = (
+            itertools.chain(
+                self._internal_arrays.values(),
+                self._internal_tables.values(),
+                (
+                    external.client
+                    for external in self._external_data.values()
+                    if external.client is not None
+                    and (self._validate or external.updated)
+                ),
+            ),
+            self._desc_nodes.values(),
+        )
+
+        def close(node: BaseClient) -> Exception | None:
+            try:
+                node.close_stream()
+            except Exception as error:
+                logger.exception("Failed to close Tiled stream %s", node.uri)
+                return error
+            return None
+
+        errors = [
+            error
+            for level in levels
+            # Deduplicate: the same node can appear under several keys.
+            for error in self._for_each(
+                close, {node.uri: node for node in level}.values()
+            )
+            if error is not None
+        ]
+        if errors:
+            raise errors[0]
 
     def stop(self, doc: RunStop):
         if self.root_node is None:
             raise RuntimeError(
                 "RunWriter is not properly initialized: no Start document has been recorded."
             )
+        try:
+            with self._traced("btp.run.stop", exit_status=doc.get("exit_status")):
+                self._finish(doc)
+        finally:
+            self._span.end()
 
+    def _finish(self, doc: RunStop):
         # Write the cached internal data
         for desc_name, data_cache in self._internal_data_cache.items():
             if data_cache:
@@ -884,113 +1197,59 @@ class _RunWriter(DocumentRouter):
 
         # Write the cached StreamDatums data.
         # Only update the data_source _once_ per each StreamResource node, even if consuming multiple StreamDatums.
-        updated_node_and_cons: dict[
-            tuple[BaseClient, ConsolidatorBase], list[Patch]
-        ] = defaultdict(list)
+        patches: dict[str, list[Patch]] = defaultdict(list)  # by full_data_key
         for stream_datum_doc in self._external_data_cache.values():
-            sres_node, consolidator, patch = self._update_consolidator(stream_datum_doc)
-            updated_node_and_cons[(sres_node, consolidator)].append(patch)
-        for (sres_node, consolidator), patches in updated_node_and_cons.items():
-            final_patch = Patch.combine_patches(patches)
-            self._update_data_source_for_node(
-                sres_node, consolidator.get_data_source(), patch=final_patch
+            sres_uid = stream_datum_doc["stream_resource"]
+            external = self._get_external_data(sres_uid, stream_datum_doc["descriptor"])
+            if self._streaming and external.client is None:
+                # Register the node empty, so that its data arrives as an update.
+                self._register_external_data(external)
+            patches[self._full_data_keys[sres_uid]].append(
+                external.consolidator.consume_stream_datum(stream_datum_doc)
             )
 
-        # Select unique pairs of (sres_node, consolidator)
-        node_and_cons = {
-            (sres_node, self._consolidators[sres_uid])
-            for sres_uid, sres_node in self._sres_nodes.items()
-        }
-        # If there is any metadata on this consolidator (e.g. `frame_per_point`), update the node
-        for sres_node, consolidator in node_and_cons:
-            if cons_md := consolidator.metadata:
-                sres_node.update_metadata(metadata=cons_md, drop_revision=True)
+        def write_data_source(full_data_key: str) -> None:
+            external = self._external_data[full_data_key]
+            if external.client is None:
+                # Not streaming: register the node once, with its complete data.
+                self._register_external_data(external)
+            else:
+                self._update_external_data(
+                    external, Patch.combine_patches(patches[full_data_key])
+                )
 
-        # Validate the Structure of the data for each external resource, if requested
-        # Try validating directly on the server, first; if endpoint is not available, do it locally
-        try:
-            if self._validate:
-                for attempt in retry_context():
-                    with attempt:
-                        response = self.root_node.context.http_client.post(
-                            self.root_node.uri.replace(
-                                "/api/v1/metadata/", "/custom/validate/", 1
-                            ),
-                            params={"fix": True},
-                            content=safe_json_dump(
-                                {"ignore_errors": self.ignore_errors}
-                            ),
-                        )
+        self._for_each(write_data_source, patches)
 
-                try:
-                    content = handle_error(response).json()
-                    _notes = content.get("notes", [])
-                    if content.get("valid"):
-                        self.notes.extend(_notes)
-                        for note in _notes:
-                            warnings.warn("Remote validation: " + note, stacklevel=2)
-                        if not _notes:
-                            logger.info(
-                                "Remote validation successful for all external data."
-                            )
-                    else:
-                        msg = "Remote validation failed: " + "; ".join(_notes)
-                        raise ValidationException(msg, self.root_node.item["id"])
-
-                except httpx.HTTPStatusError as e:
-                    # Backcompatibility: if the server does not support validation endpoint,
-                    # it will return 404 Not Found error; in this case, attempt to validate
-                    # the data structure locally with the Consolidator.
-
-                    if response.status_code == httpx.codes.NOT_FOUND:
-                        warnings.warn(
-                            "Tiled server does not support remote validation. "
-                            "Attempting to validate the data structure locally."
-                        )
-                        for sres_node, consolidator in node_and_cons:
-                            title = f"Validation of '{sres_node.item['id']}'"
-                            try:
-                                _notes = consolidator.validate(fix_errors=True)
-                                self.notes.extend(
-                                    [title + ": " + note for note in _notes]
-                                )
-                            except Exception as e:
-                                msg = (
-                                    f"{type(e).__name__}: "
-                                    + str(e)
-                                    .replace("\n", " ")
-                                    .replace("\r", "")
-                                    .strip()
-                                )
-                                msg = title + f" failed with error: {msg}"
-                                if any(
-                                    re.search(ptrn, msg) for ptrn in self.ignore_errors
-                                ):
-                                    warnings.warn(msg)
-                                else:
-                                    raise ValidationException(
-                                        msg, sres_node.item["id"]
-                                    ) from e
-                            self._update_data_source_for_node(
-                                sres_node, consolidator.get_data_source()
-                            )
-                    else:
-                        msg = (
-                            "Remote validation request failed with status code "
-                            f"{response.status_code}: {response.text}"
-                        )
-                        raise ValidationException(msg, self.root_node.item["id"]) from e
-
-        except Exception:
-            raise
-
-        finally:
-            # Write the stop document to the metadata, include notes from the normalizer, if any
-            notes = list(
-                dict.fromkeys(doc.pop("_run_normalizer_notes", []) + self.notes)
+        # Update the metadata of a node only if its consolidator's metadata
+        # (e.g. `frame_per_point`) changed since the node was registered.
+        def update_metadata(external: _ExternalData) -> None:
+            cast("BaseClient", external.client).update_metadata(
+                metadata=external.consolidator.metadata, drop_revision=True
             )
-            md_update = {"stop": doc, **({"notes": notes} if notes else {})}
-            self.root_node.update_metadata(metadata=md_update, drop_revision=True)
+
+        self._for_each(
+            update_metadata,
+            [
+                external
+                for external in self._external_data.values()
+                if external.client is not None
+                and external.consolidator.metadata != external.metadata
+            ],
+        )
+
+        # Write the stop document to the metadata, include notes from the normalizer, if any
+        notes = list(dict.fromkeys(doc.pop("_run_normalizer_notes", []) + self.notes))
+        md_update = {"stop": doc, **({"notes": notes} if notes else {})}
+        self.root_node.update_metadata(metadata=md_update, drop_revision=True)
+
+        # Validate the run if requested; this will raise an error if the run is invalid.
+        # TODO: Validation in TiledWriter is deprecated and will be removed in a future release.
+        if self._validate:
+            with self._traced("btp.run.validate"):
+                self.root_node.validate(
+                    ignore_errors=self.ignore_errors, raise_on_error=True
+                )
+        self._close_stream_tree()
 
     def descriptor(self, doc: EventDescriptor):
         desc_name = doc["name"]  # Name of the descriptor/stream
@@ -1005,12 +1264,16 @@ class _RunWriter(DocumentRouter):
                 for k, v in doc.items()
                 if k not in {"name", "object_keys", "run_start"}
             }
-            desc_node = self.root_node.create_container(
-                key=desc_name,
-                metadata=truncate_json_overflow(metadata),
-                specs=[Spec("BlueskyEventStream", version="3.0"), Spec("composite")],
-                access_tags=self.access_tags,
-            ).base
+            with self._traced("btp.stream.create", stream=desc_name):
+                desc_node = self.root_node.create_container(
+                    key=desc_name,
+                    metadata=truncate_json_overflow(metadata),
+                    specs=[
+                        Spec("BlueskyEventStream", version="3.0"),
+                        Spec("composite"),
+                    ],
+                    access_tags=self.access_tags,
+                ).base
 
             # Keep track of data_keys for internal array data to be written as zarr or ragged, if any
             for key, val in doc.get("data_keys", {}).items():
@@ -1018,6 +1281,12 @@ class _RunWriter(DocumentRouter):
                     if None in val.get("shape", ()):
                         self._int_ragged_array_keys[desc_name].add(key)
                     elif 0 <= self._max_array_size < math.prod(val.get("shape", ())):
+                        self._int_array_keys[desc_name].add(key)
+                    elif (dtype_numpy := val.get("dtype_numpy")) and numpy.dtype(
+                        dtype_numpy
+                    ).kind in {"U", "S", "O"}:
+                        # String/bytes/object arrays can not be stored in SQL in a
+                        # readable form, so always write them as zarr arrays.
                         self._int_array_keys[desc_name].add(key)
         else:
             # Rare Case: This new descriptor likely updates stream configs mid-experiment
@@ -1031,7 +1300,8 @@ class _RunWriter(DocumentRouter):
                 updates[-1].update({"configuration": conf_meta})
             # Update the metadata with the new configuration
             metadata = {"_config_updates": truncate_json_overflow(updates)}
-            desc_node.update_metadata(metadata=metadata, drop_revision=True)
+            with self._traced("btp.stream.update", stream=desc_name):
+                desc_node.update_metadata(metadata=metadata, drop_revision=True)
 
         self._desc_nodes[doc["uid"]] = self._desc_nodes[desc_name] = (
             desc_node  # Keep a reference to the node
@@ -1060,64 +1330,61 @@ class _RunWriter(DocumentRouter):
     def stream_resource(self, doc: StreamResource):
         self._stream_resource_cache[doc["uid"]] = doc
 
-    def get_sres_node(
+    def _get_external_data(
         self, sres_uid: str, desc_uid: str | None = None
-    ) -> tuple[BaseClient, ConsolidatorBase]:
-        """Get the Tiled node and the associate Consolidator corresponding to the data_key in StreamResource
+    ) -> _ExternalData:
+        """Get the external data for the data_key of a StreamResource
 
-        If the node does not exist, register it from a cached StreamResource document. Keep a reference to the
-        node and the corresponding Consolidator object. If the node already exists, return the existing one.
-
-        The nodes and consolidators are referenced by both:
-        - sres_uid: the uid of the StreamResource document
-        - desc_name + data_key: the name of the descriptor (stream) and the data_key
+        If the StreamResource is new, create a Consolidator from its cached
+        document. If its data_key already has a Consolidator (from an earlier
+        StreamResource), reuse it; the new data is appended to it. This makes no
+        request to Tiled: the node is registered separately.
         """
 
-        if sres_uid in self._sres_nodes.keys():
-            sres_node = self._sres_nodes[sres_uid]
-            consolidator = self._consolidators[sres_uid]
+        if sres_uid in self._full_data_keys:
+            return self._external_data[self._full_data_keys[sres_uid]]
 
-        elif sres_uid in self._stream_resource_cache.keys():
-            if not desc_uid:
-                raise RuntimeError(
-                    "Descriptor uid must be specified to initialize a Stream Resource node"
-                )
-
-            # Define `full_data_key` as desc_name + _ + data_key to ensure uniqueness across streams
-            sres_doc = self._stream_resource_cache[sres_uid]
-            desc_node = self._desc_nodes[desc_uid]
-            full_data_key = (
-                f"{desc_node.item['id']}_{sres_doc['data_key']}"  # desc_name + data_key
-            )
-
-            # Check if there already exists a Node and a Consolidator for this data_key
-            # i.e. this is an additional StreamResource, whose data should be concatenated with the existing one
-            if full_data_key in self._sres_nodes.keys():
-                sres_node = self._sres_nodes[full_data_key]
-                consolidator = self._consolidators[full_data_key]
-                consolidator.update_from_stream_resource(sres_doc)
-            else:
-                consolidator = consolidator_factory(sres_doc, desc_node.metadata)
-                data_source = consolidator.get_data_source()
-                sres_node = desc_node.new(
-                    key=consolidator.data_key,
-                    structure_family=data_source.structure_family,
-                    data_sources=[data_source],
-                    metadata={},
-                    specs=[],
-                    access_tags=self.access_tags,
-                )
-
-            self._consolidators[sres_uid] = self._consolidators[full_data_key] = (
-                consolidator
-            )
-            self._sres_nodes[sres_uid] = self._sres_nodes[full_data_key] = sres_node
-        else:
+        if sres_uid not in self._stream_resource_cache:
             raise RuntimeError(
                 f"Stream Resource {sres_uid} is referenced before being received."
             )
+        if not desc_uid:
+            raise RuntimeError(
+                "Descriptor uid must be specified to initialize a Stream Resource node"
+            )
 
-        return sres_node, consolidator
+        # Define `full_data_key` as desc_name + _ + data_key to ensure uniqueness across streams
+        sres_doc = self._stream_resource_cache[sres_uid]
+        desc_node = self._desc_nodes[desc_uid]
+        full_data_key = f"{desc_node.item['id']}_{sres_doc['data_key']}"
+
+        if full_data_key in self._external_data:
+            external = self._external_data[full_data_key]
+            external.consolidator.update_from_stream_resource(sres_doc)
+        else:
+            external = self._external_data[full_data_key] = _ExternalData(
+                consolidator_factory(sres_doc, desc_node.metadata), desc_node
+            )
+        self._full_data_keys[sres_uid] = full_data_key
+
+        return external
+
+    def _register_external_data(self, external: _ExternalData) -> None:
+        with self._traced(
+            "btp.data_source.register",
+            stream=external.parent.item["id"],
+            data_key=external.consolidator.data_key,
+            mimetype=external.consolidator.mimetype,
+        ):
+            external.register(self.access_tags)
+
+    def _update_external_data(self, external: _ExternalData, patch: Patch) -> None:
+        with self._traced(
+            "btp.data_source.update",
+            data_key=external.consolidator.data_key,
+            patch_shape=patch.shape,
+        ):
+            external.update(patch)
 
     def stream_datum(self, doc: StreamDatum):
         if self._batch_size <= 1:
@@ -1157,8 +1424,10 @@ class TiledWriter:
         backup_dictionary: dict | None = None,
         batch_size: int = BATCH_SIZE,
         max_array_size: int = MAX_ARRAY_SIZE,
-        validate: bool = False,
+        validate: Optional[bool] = None,
         ignore_errors: Optional[list[str]] = None,
+        streaming: bool = True,
+        max_workers: int = 1,
     ):
         """Callback for writing metadata and data from Bluesky documents into Tiled.
 
@@ -1193,7 +1462,7 @@ class TiledWriter:
             to Tiled. All documents for the entire Bluesky Run will be written in JSONLines format,
             allowing for recovery in case of errors during the writing process.
         batch_size : int
-            The number of Events or StreamDatums collect before writing them to Tiled.
+            The number of Events or StreamDatums collect before writing them to Tiled (default 200).
             This is useful for reducing the number of write operations and improving performance when
             writing large amounts of data (e.g. database migration). For streaming applications,
             it is recommended to set this parameter to <= 1, so that each Event or StreamDatum is written
@@ -1201,6 +1470,24 @@ class TiledWriter:
         validate : bool
             If True, validate all data sources before writing to Tiled. This requires the access to the
             files on the client or remote validation endpoint to be enabled on the server.
+        streaming : bool
+            Set to False if no client follows the runs live through Tiled subscriptions, e.g. when
+            migrating existing data. An external data node that is first written at the end of the run
+            (see `batch_size`) is then registered once, with its complete data, instead of being
+            registered empty and updated later. Subscribers are notified of the new node but not of
+            its data, which is why this is not the default. On a Tiled server that cannot close all
+            nodes of a run in one request, clients subscribed to such a node are also not told when
+            the run ends.
+        max_workers : int
+            Number of threads used to write external data nodes at the end of a run (default 1:
+            sequentially). Documents are always processed one at a time, in order. Only the requests
+            triggered by the Stop document for different nodes are sent concurrently, and all of them
+            complete before the Stop document is recorded and subscribers are told that the run has
+            ended. With more than one worker, the nodes of an event stream may be created (and listed
+            by Tiled) in a different order than its data_keys. Do not use more than one worker with a
+            server that uses an in-memory SQLite catalog (as in tests and demos): its requests share
+            one database connection, and concurrent writes can be silently lost. PostgreSQL and
+            file-based SQLite catalogs are safe.
         """
 
         self.client = client.include_data_sources()
@@ -1212,8 +1499,20 @@ class TiledWriter:
         self._run_router = RunRouter([self._factory])
         self._batch_size = batch_size
         self._max_array_size = max_array_size
-        self._validate = validate
+        if validate:
+            warnings.warn(
+                "The `validate` argument of TiledWriter is deprecated and will be removed in a "
+                "future release. Please consider validating the run after it has been written "
+                "using the `BlueskyRunV3.validate` method on the Tiled client instead.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        self._validate = bool(validate)
         self.ignore_errors = ignore_errors or []
+        self._streaming = streaming
+        if max_workers < 1:
+            raise ValueError(f"max_workers must be at least 1, not {max_workers}")
+        self._max_workers = max_workers
 
     def _factory(self, name, doc):
         """Factory method to create a callback for writing a single run into Tiled.
@@ -1230,6 +1529,8 @@ class TiledWriter:
             max_array_size=self._max_array_size,
             validate=self._validate,
             ignore_errors=self.ignore_errors,
+            streaming=self._streaming,
+            max_workers=self._max_workers,
         )
 
         if self._normalizer:
@@ -1260,7 +1561,9 @@ class TiledWriter:
         backup_directory: str | None = None,
         batch_size: int = BATCH_SIZE,
         max_array_size: int = MAX_ARRAY_SIZE,
-        validate: bool = False,
+        validate: Optional[bool] = None,
+        streaming: bool = True,
+        max_workers: int = 1,
         **kwargs,
     ):
         client = from_uri(uri, **kwargs)
@@ -1273,6 +1576,8 @@ class TiledWriter:
             batch_size=batch_size,
             max_array_size=max_array_size,
             validate=validate,
+            streaming=streaming,
+            max_workers=max_workers,
         )
 
     @classmethod
@@ -1286,7 +1591,9 @@ class TiledWriter:
         backup_directory: str | None = None,
         batch_size: int = BATCH_SIZE,
         max_array_size: int = MAX_ARRAY_SIZE,
-        validate: bool = False,
+        validate: Optional[bool] = None,
+        streaming: bool = True,
+        max_workers: int = 1,
         **kwargs,
     ):
         client = from_profile(profile, **kwargs)
@@ -1299,6 +1606,8 @@ class TiledWriter:
             batch_size=batch_size,
             max_array_size=max_array_size,
             validate=validate,
+            streaming=streaming,
+            max_workers=max_workers,
         )
 
     def __call__(self, name, doc):
